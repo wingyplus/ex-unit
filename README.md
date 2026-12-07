@@ -12,7 +12,7 @@ required, and no change to your `mix.exs`.
 
 On a Mix project:
 
-- install the `ex-unit` toolchain: `dagger install github.com/wingyplus/ex_unit_otel`
+- install the `ex-unit` toolchain: `dagger install github.com/wingyplus/ex-unit`
 - run tests: `dagger check ex-unit:test-all`. For each Mix project, it:
   - creates a container from the pinned Elixir/Erlang Alpine image (`images/elixir`),
     with `git` and a C toolchain for dependencies and Hex/rebar3 caches
