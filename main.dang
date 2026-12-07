@@ -1,0 +1,326 @@
+pub description = "A toolchain for testing Elixir applications with automatic OpenTelemetry tracing"
+
+type ExUnit {
+  """
+  The default Elixir image (Elixir + Erlang/OTP on Alpine), pinned in
+  images/elixir/Dockerfile.
+  """
+  let elixirImage: Container! {
+    currentModule.source.directory("images/elixir").dockerBuild
+  }
+
+  """
+  The ex_unit_otel source directory bundled with this module
+  """
+  let exUnitOtelSource = currentModule.source.directory("ex_unit_otel")
+
+  """
+  The source directory containing your Mix project, taken from the
+  workspace at `sourcePath` in the constructor.
+  """
+  pub source: Directory!
+
+  """
+  Additional arguments to pass to `mix test` (e.g., ["--trace", "--seed", "0"])
+  """
+  pub args: [String!]! = []
+
+  """
+  Optional: an official `elixir` image tag prefix (e.g., "1.19", "1.18-otp-27").
+  `-alpine` is appended. Empty uses the pinned default image.
+
+  Only relevant when using the default base.
+  """
+  pub elixirVersion: String!
+
+  """
+  Optional: a custom image that replaces the default Elixir base.
+  """
+  pub container: Container = null
+
+  """
+  Skip mounting the source code directory and fetching/compiling dependencies
+  before running `test`. Set true when the container already has both baked in.
+  """
+  pub skipInstallDeps: Boolean!
+
+  """
+  Construct the toolchain from a workspace.
+
+  `source` is taken from the workspace at `sourcePath`; every other field is
+  exposed here so consumers and `customizations` can configure the full
+  pipeline (mix test args, Elixir version, custom container, dependency
+  installation).
+  """
+  new(
+    ws: Workspace!,
+    sourcePath: String! = "/",
+    args: [String!]! = [],
+    """
+    Optional: an official `elixir` image tag prefix (e.g., "1.19", "1.18-otp-27").
+    `-alpine` is appended. Empty uses the pinned default image.
+    """
+    elixirVersion: String! = "",
+    container: Container = null,
+    """
+    Skip mounting the source code directory and fetching/compiling dependencies
+    before running `test`. Set true when the container already has both baked in.
+    """
+    skipInstallDeps: Boolean! = false,
+  ) {
+    self.source = ws.directory(sourcePath)
+    self.args = args
+    self.elixirVersion = elixirVersion
+    self.container = container
+    self.skipInstallDeps = skipInstallDeps
+    self
+  }
+
+  """
+  The default Elixir + Alpine base: git and a C toolchain for dependencies,
+  Hex and rebar3 installed, package caches mounted.
+  """
+  let defaultBase: Container! {
+    let image = if (elixirVersion == "") {
+      elixirImage
+    } else {
+      elixirImage.from("elixir:" + elixirVersion + "-alpine")
+    }
+    image
+      .withExec(["apk", "add", "--no-cache", "git", "build-base"])
+      .withEnvVariable("MIX_ENV", "test")
+      .withEnvVariable("HEX_HOME", "/root/.hex")
+      .withMountedCache("/root/.hex", cacheVolume("ex-unit-toolchain-hex"))
+      .withMountedCache("/root/.cache/rebar3", cacheVolume("ex-unit-toolchain-rebar3"))
+      .withExec(["mix", "local.hex", "--force", "--if-missing"])
+      .withExec(["mix", "local.rebar", "--force", "--if-missing"])
+  }
+
+  """
+  The base used by `test`: the custom container if provided, else the default.
+  """
+  let base: Container! {
+    if (container != null) {
+      container
+    } else {
+      defaultBase
+    }
+  }
+
+  """
+  Test a Mix project with ExUnit and OpenTelemetry tracing.
+
+  Builds a container from the base (custom or default), installs
+  ex_unit_otel, adds your source, fetches and compiles dependencies, then
+  runs `mix test` with the ExUnitOtel formatter.
+  """
+  pub test: Void {
+    let ctr = installExUnitOtel(base)
+    if (!skipInstallDeps) {
+      ctr = installDeps(ctr)
+    }
+    testMix(ctr).sync
+    null
+  }
+
+  """
+  Mix projects visible from the client's cwd: its nearest enclosing project
+  plus projects at or below it. Paths are cwd-relative.
+  """
+  pub projects(ws: Workspace!): [String!]! {
+    ws.findRoots(
+      markers: ["mix.exs"],
+      exclude: ["**/deps/**", "**/_build/**", "**/node_modules/**"],
+    )
+  }
+
+  """
+  Test every Mix project in the caller's cone. A strict ancestor is returned
+  by discovery for context but is not tested from a descendant cwd, and the
+  apps of an umbrella project are tested through the umbrella.
+  """
+  pub testAll(ws: Workspace!): Void @check {
+    testablePaths(ws)
+      .each { path => ExUnit(ws, sourcePath: path, args: args, elixirVersion: elixirVersion, container: container, skipInstallDeps: skipInstallDeps).test }
+    null
+  }
+
+  """
+  The projects `testAll` runs: discovered projects, minus strict ancestors and
+  minus projects inside an umbrella project that is itself tested.
+  """
+  pub testablePaths(ws: Workspace!): [String!]! {
+    let candidates = projects(ws).filter { path => path.hasPrefix("..") == false }
+    let umbrellas = candidates.filter { path => isUmbrella(ws, path) }
+    candidates.filter { path =>
+      umbrellas.filter { umbrella => isInside(path, umbrella) }.length == 0
+    }
+  }
+
+  """
+  Discovery is cwd-relative, prunes dependency and build trees, and automatic
+  checks exclude strict ancestors.
+  """
+  pub discoveryCheck: Void @check {
+    let fixture = currentModule.source.directory("tests/discovery/ancestor")
+    let ws = fixture.asWorkspace(cwd: "work")
+    let found = projects(ws)
+    if (found.contains("..") == false or found.contains("app") == false) {
+      raise "ExUnit discovery should return the nearest ancestor and cwd descendants: " + found.join(", ")
+    }
+
+    let nestedWs = fixture.asWorkspace(cwd: "work/app/nested/deeper")
+    let nestedFound = projects(nestedWs)
+    if (nestedFound.length != 1 or nestedFound.contains("../..") == false) {
+      raise "ExUnit discovery should prefer the nearer mix.exs over the ancestor: " + nestedFound.join(", ")
+    }
+
+    # deps/ and _build/ are gitignored, so the vendored markers are written
+    # at check time.
+    let vendoredWs = fixture
+      .withNewFile("work/app/deps/vendored/mix.exs", "defmodule Vendored.MixProject do\nend\n")
+      .withNewFile("work/app/_build/test/lib/vendored/mix.exs", "defmodule Built.MixProject do\nend\n")
+      .asWorkspace(cwd: "work")
+    let vendoredFound = projects(vendoredWs)
+    if (vendoredFound.contains("app/deps/vendored") or vendoredFound.contains("app/_build/test/lib/vendored")) {
+      raise "ExUnit discovery should prune deps and _build: " + vendoredFound.join(", ")
+    }
+    null
+  }
+
+  """
+  The apps of an umbrella project are discovered, but only the umbrella
+  itself is tested.
+  """
+  pub umbrellaCheck: Void @check {
+    let ws = currentModule.source.directory("tests/discovery/umbrella").asWorkspace
+    let found = projects(ws)
+    if (found.contains("apps/one") == false or found.contains("apps/two") == false) {
+      raise "ExUnit discovery should find umbrella apps: " + found.join(", ")
+    }
+    let testable = testablePaths(ws)
+    if (testable.length != 1 or testable.contains("apps/one")) {
+      raise "ExUnit should test an umbrella only through its root: " + testable.join(", ")
+    }
+    testAll(ws)
+    null
+  }
+
+  """
+  From a configless subdirectory, automatic testing skips a failing ancestor
+  but still fails for a broken descendant project.
+  """
+  pub cwdScopeCheck: Void @check {
+    let fixture = currentModule.source.directory("tests/discovery/ancestor")
+    let failingTest = "defmodule FailingTest do\n  use ExUnit.Case\n\n  test \"fails\" do\n    assert 1 == 2\n  end\nend\n"
+    let failingAncestor = fixture
+      .withNewFile("test/failing_test.exs", failingTest)
+      .asWorkspace(cwd: "work")
+    ExUnit(failingAncestor).testAll(failingAncestor)
+
+    let failingDescendant = fixture
+      .withNewFile("work/app/test/failing_test.exs", failingTest)
+      .asWorkspace(cwd: "work")
+    let dirtyExUnit = ExUnit(failingDescendant)
+    let failed = {
+      dirtyExUnit.testAll(failingDescendant)
+      false
+    } rescue {
+      else => true
+    }
+    if (failed == false) {
+      raise "ExUnit should test a failing descendant project"
+    }
+    null
+  }
+
+  """
+  True when `path` is strictly inside the project at `parent`.
+  """
+  let isInside(path: String!, parent: String!): Boolean! {
+    if (path == parent) {
+      false
+    } else {
+      parent == "." or path.hasPrefix(parent + "/")
+    }
+  }
+
+  """
+  True when the project at `path` is an umbrella (its mix.exs sets apps_path).
+  """
+  let isUmbrella(ws: Workspace!, path: String!): Boolean! {
+    ws.directory(path).file("mix.exs").contents.contains("apps_path")
+  }
+
+  """
+  Add the source at /app, then fetch and compile its test dependencies.
+  Host `deps` and `_build` are skipped: they were built for another system.
+  """
+  let installDeps(ctr: Container!): Container! {
+    ctr
+      .withDirectory("/app", source, exclude: ["deps", "_build"])
+      .withWorkdir("/app")
+      .withEnvVariable("MIX_ENV", "test")
+      .withExec(["mix", "deps.get"])
+      .withExec(["mix", "deps.compile"])
+  }
+
+  """
+  Run `mix test` with the ExUnitOtel formatter on a container that already
+  has source + dependencies. Installs ex_unit_otel first. Returns the
+  post-run container.
+
+  Mix prunes code paths of applications the project does not depend on, which
+  would hide ex_unit_otel, so the project is compiled with
+  `--no-prune-code-paths` in the same Mix invocation as `test`.
+  """
+  pub testMix(ctr: Container!): Container! {
+    installExUnitOtel(ctr)
+      .withEnvVariable("MIX_ENV", "test")
+      .withExec(["mix", "do", "compile", "--no-prune-code-paths", "+", "test", "--formatter", "ExUnit.CLIFormatter", "--formatter", "ExUnitOtel"] + args)
+  }
+
+  """
+  Install ex_unit_otel into a container you manage yourself.
+
+  ex_unit_otel and its OpenTelemetry dependencies are compiled with the
+  container's own Elixir and Erlang/OTP and placed in /opt/ex_unit_otel/lib,
+  which is added to ERL_LIBS. Run tests yourself with:
+
+      mix do compile --no-prune-code-paths + test --formatter ExUnit.CLIFormatter --formatter ExUnitOtel
+
+  Requires Elixir 1.15+, and Hex access to fetch the dependencies.
+  """
+  pub installExUnitOtel(ctr: Container!): Container! {
+    ctr
+      .withDirectory("/opt/ex_unit_otel/lib", exUnitOtelBuild(ctr))
+      .withEnvVariable("ERL_LIBS", "/opt/ex_unit_otel/lib")
+  }
+
+  """
+  ex_unit_otel compiled in `ctr`: one directory per application, each with an
+  `ebin` (and `priv` when present). Symlinks are resolved so it can be copied.
+  """
+  let exUnitOtelBuild(ctr: Container!): Directory! {
+    ctr
+      .withDirectory("/opt/ex_unit_otel/src", exUnitOtelSource, exclude: ["deps", "_build"])
+      .withWorkdir("/opt/ex_unit_otel/src")
+      .withEnvVariable("MIX_ENV", "prod")
+      # Leave out the optional Igniter installer and its dependencies.
+      .withEnvVariable("EX_UNIT_OTEL_RUNTIME_ONLY", "1")
+      .withExec(["mix", "local.hex", "--force", "--if-missing"])
+      .withExec(["mix", "local.rebar", "--force", "--if-missing"])
+      .withExec(["mix", "deps.get", "--only", "prod"])
+      .withExec(["mix", "compile"])
+      .withExec(["cp", "-rL", "_build/prod/lib", "/opt/ex_unit_otel/build"])
+      .directory("/opt/ex_unit_otel/build")
+  }
+
+  """
+  The bundled ex_unit_otel library, as a Directory, for fully-manual
+  integration (the package is not yet published to Hex).
+  """
+  pub exUnitOtel: Directory! {
+    exUnitOtelSource
+  }
+}

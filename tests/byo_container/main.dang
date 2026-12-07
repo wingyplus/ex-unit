@@ -1,0 +1,45 @@
+type ByoContainer {
+  """
+  The toolchain. Its constructor needs a workspace; only the lower-level
+  functions are used here, so this module's own source serves.
+  """
+  let tool: ExUnit! {
+    exUnit(ws: currentModule.source.asWorkspace)
+  }
+
+  """
+  A custom container on an older Elixir with a trivial passing project and
+  its dependencies already fetched: the bring-your-own-container case.
+  """
+  let project: Container! {
+    container
+      .from("elixir:1.18-otp-27-alpine")
+      .withNewFile("/app/mix.exs", "defmodule Byo.MixProject do\n  use Mix.Project\n\n  def project, do: [app: :byo, version: \"0.1.0\"]\nend\n")
+      .withNewFile("/app/test/test_helper.exs", "ExUnit.start()\n")
+      .withNewFile("/app/test/byo_test.exs", "defmodule ByoTest do\n  use ExUnit.Case\n\n  test \"passes\" do\n    assert true\n  end\nend\n")
+      .withWorkdir("/app")
+      .withEnvVariable("MIX_ENV", "test")
+  }
+
+  """
+  installExUnitOtel makes the formatter loadable in a container you manage,
+  built with that container's Elixir and Erlang/OTP.
+  """
+  pub installCheck(): Void @check {
+    tool
+      .installExUnitOtel(project)
+      .withExec(["mix", "do", "compile", "--no-prune-code-paths", "+", "run", "-e", "{:module, ExUnitOtel} = Code.ensure_loaded(ExUnitOtel)"])
+      .sync
+    null
+  }
+
+  """
+  testMix runs the project's tests with the ExUnitOtel formatter.
+  """
+  pub testMixCheck(): Void @check {
+    tool
+      .testMix(project)
+      .sync
+    null
+  }
+}

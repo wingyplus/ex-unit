@@ -1,0 +1,8 @@
+# Uses the ex-unit module from this repository as a toolchain, the way a
+# project would install it, with settings instead of constructor arguments.
+[modules.ex-unit]
+source = "../.."
+
+[modules.ex-unit.settings]
+sourcePath = "/tests/toolchain_sample"
+elixirVersion = "1.19"
